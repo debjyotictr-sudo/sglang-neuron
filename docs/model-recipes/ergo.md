@@ -270,10 +270,12 @@ Multi-turn sessions append a few thousand tokens to a long prompt. Rerunning a w
 
 ### Numerical independence
 
-A token's numerics do not depend on where it is computed: its decode batch row, its offset in a chunk or span, the
-program (chunk or resume span), or what pads the chunk after it. The same positions leave bit-identical caches and
-the same first token. That is what makes a prefix hit, a partial-page resume and a P/D handoff decode exactly as a
-cold aggregated run. The kernels get there by:
+The kernels keep a token's numerics close to independent of where it is computed: its decode batch row, its offset in
+a chunk or span, the program (chunk or resume span), or what pads the chunk after it. The chunk and span programs
+agree to within numerical tolerance, not bit for bit in every case, so a prefix hit, a partial-page resume or a P/D
+handoff decodes as a cold aggregated run does up to that tolerance; greedy text can diverge late on some prompts
+(one 27K-token prompt computed wholly on the 2048-token safe spans first differed from its chunk-program run a few
+dozen tokens into the answer, both answers correct). The kernels get there by:
 
 - summing collective partials in a fixed rank order (`kernels/fixed_order.py`: an all-to-all or all-gather of the
   partials as bytes, then a rank-order sum) instead of ring reduce-scatters and all-reduces, whose order follows a
