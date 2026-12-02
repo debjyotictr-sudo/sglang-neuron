@@ -107,7 +107,48 @@ _SOURCES_MD5 = {
     ("sglang.srt.mem_cache.common", "_req_radix_key"): "06537cd4b740f3cb416258650acd671f",
     ("sglang.srt.mem_cache.unified_radix_cache", "UnifiedRadixCache.swa_reprefill_tail_tokens"):
         "5e66681f8b38edc63dce0d679c636cd9",
+    # every child key of every tree comes from it (bytes_child_keys)
+    ("sglang.srt.mem_cache.radix_cache", "RadixKey.child_key_at"): "4d00027e907187a307b16a56b7d722a2",
 }
+# a child key of a page this long or longer is the page's token bytes (bytes_child_keys)
+BYTES_KEY_MIN_PAGE = 1024
+
+
+def bytes_child_keys() -> None:
+    """Key a tree node's children by the page's int64 token bytes, not a tuple of its tokens, for pages of
+    BYTES_KEY_MIN_PAGE tokens or more (this tree's: one prefill chunk). Upstream builds and hashes a tuple of the
+    chunk's tokens at every node of every insert and match walk; a chunked prompt's every chunk checkpoints its whole
+    prefix (Scheduler.stash_chunked_request), so a 1M prompt's late chunks spent ~300 ms of the scheduler's next-batch
+    selection in those walks, ahead of the next chunk's launch (the device then idled between chunks). Bytes compare
+    equal exactly when the tokens do, so the tree is the same; every child key of every tree in the process comes from
+    this one method. Smaller pages (and bigram keys) keep upstream's tuples."""
+    from array import array
+
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+
+    orig = RadixKey.child_key_at
+    if getattr(orig, "_neuron_bytes_key", False):
+        return
+
+    def child_key_at(self, offset: int, page_size: int = 1):
+        if page_size < BYTES_KEY_MIN_PAGE or self.is_bigram:
+            return orig(self, offset, page_size)
+        if offset < 0 or offset + page_size > len(self):
+            raise IndexError(
+                f"RadixKey child range out of bounds: offset={offset}, "
+                f"page_size={page_size}, len={len(self)}"
+            )
+        seg = self.token_ids[offset: offset + page_size]
+        if not (isinstance(seg, array) and seg.typecode == "q"):
+            seg = array("q", seg)
+        plain = seg.tobytes()
+        if self.cache_salt is not None:
+            return ((self.extra_key, self.cache_salt), plain)
+        return plain if self.extra_key is None else (self.extra_key, plain)
+
+    child_key_at._neuron_bytes_key = True
+    child_key_at.__wrapped__ = orig       # the pin check (register_backend, every registration) reads upstream's source
+    RadixKey.child_key_at = child_key_at
 
 
 def insert_cap(tree, req, up_to: int) -> int:
@@ -329,4 +370,5 @@ def register_backend() -> None:
     """Check the pins and register ``build`` as backend ``neuron-chunk`` (once per process: SGLang refuses a second
     registration)."""
     source_guard.check_targets(_SOURCES_MD5, __name__)
+    bytes_child_keys()
     register_radix_cache_backend(BACKEND, build)
