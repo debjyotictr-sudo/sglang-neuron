@@ -93,16 +93,16 @@ PARTIAL_PAGES_MIN = 8       # the default partial-page entries' floor (apply_def
 TIERS = (1, 4, 16, 64)      # serve/layout.TIERS (kept in step by a unit test)
 # The HBM scratchpad page, MiB, by serving role (catalog.ModelSpec.scratchpad_page_mb): the graphs compile with it
 # (--hbm-scratchpad-page-size) and the runtime bills it (NEURON_SCRATCHPAD_PAGE_SIZE). Every loaded program shares one
-# scratchpad a rank, the largest program's internal tensors rounded up to whole pages, and a page must hold the largest
-# internal tensor (one crossing a page boundary gets a private copy). Measured in the NEFFs: a prefill
+# scratchpad a rank, the largest program's intermediate tensors rounded up to whole pages, and a page must hold the largest
+# intermediate tensor (one crossing a page boundary gets a private copy). Measured in the NEFFs: a prefill
 # segment program needs 907-972 MiB (the prior tier does not change it), the first-token program 5 MiB,
 # a decode step 1-2 MiB. The plugin's 3584 MiB page billed a whole 3.5 GiB a rank in every role. The
 # collective-destination alias guard (kernels/cc_keep.py) keeps buffers live past the collectives; the 16384-row
-# segment programs' internal-tensor extent (def.json, max offset + size of the virtual buffers) grew from 744 to
+# segment programs' intermediate-tensor extent (def.json, max offset + size of the virtual buffers) grew from 744 to
 # 1089 MiB (resume span 180 -> 285, small program 357 -> 485), past a 1024 MiB page (two pages: +1 GiB a rank). 1152
 # MiB holds it in one page. The decode step does not load a prefill segment and keeps its 128 MiB page.
 SCRATCHPAD_PAGE_MB = (("aggregated", 1152), ("prefill", 1152), ("decode", 128))
-# A rank's HBM (GiB), measured with neuron-monitor (serve/README.md, "HBM budget"): what bounds a launch is
+# A rank's HBM (GiB), measured with neuron-monitor (docs/model-recipes/ergo.md, "HBM budget"): what bounds a launch is
 # the rank's 18 GiB (a trn3 device's 144 GiB over its 8 ranks), not a count of loaded programs (an earlier "9th program fails"
 # was the 3.5 GiB scratchpad page leaving no HBM)
 HBM_RANK_GIB = 18.0

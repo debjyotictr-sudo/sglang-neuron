@@ -324,7 +324,7 @@ MODELS = {
         launch_hooks="sglang_neuron.models.ergo.launch",
         kv_handoff="sglang_neuron.models.ergo.pd.handoff",
         chunk_keyed_hicache=True,
-        # the shared scratchpad is billed in whole pages, once a rank: the prefill segments' internal tensors need
+        # the shared scratchpad is billed in whole pages, once a rank: the prefill segments' intermediate tensors need
         # <= 972 MiB, the decode step's ~2 MiB; the plugin's 3584 MiB page cost a 128K role 2.5-3.4 GiB a rank
         scratchpad_page_mb=_ergo_launch.SCRATCHPAD_PAGE_MB,
     ),

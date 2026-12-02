@@ -8,7 +8,7 @@ indexed by the request row (slot = req_pool_idx - 1), bf16, plus the page-attach
 (page P: the K / V of the last 512 positions of each rank's block of the chunk page P holds, the carry the next chunk's
 device 0 reads as its halo; every prefill segment call writes it in place, 12 MiB a page a rank). A page therefore
 holds everything a later chunk resumes from, so a radix prefix hit shares pages by reference: the request's page table
-points at the cached pages and its prefill starts at the first chunk past them (serve/README.md "Prefix cache /
+points at the cached pages and its prefill starts at the first chunk past them (docs/model-recipes/ergo.md "Prefix cache /
 HiCache").
 
 SGLang's allocator owns the pages: page size 16384 (launch.kv_page_size), --max-total-tokens = NSLOT x MAXC pages

@@ -1,17 +1,24 @@
-# Ergo on SGLang (trn3.48xlarge)
+# Ergo on Neuron
 
-Ergo is served on one trn3.48xlarge per server: `--tp-size 128` at LNC1 (the kernels' 16 devices x 8 ranks), greedy
-sampling only. Three deployments are supported:
+Ergo (`ErgoForCausalLM`, the MXFP4 checkpoint [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo)) is a
+64-layer MoE model: 16 groups of three sliding-window (512-token) attention layers and one global attention layer,
+GQA with 64 query and 8 KV heads of 128, 256 ReLU² routed experts with top-8 sigmoid routing, a shared expert and one
+leading dense block, and a context of up to 1,048,576 tokens. It is served on Trainium3, one trn3.48xlarge per server:
+`--tp-size 128` at one rank per physical NeuronCore (LNC1, the kernels' 16 devices x 8 ranks), greedy sampling only.
+Three deployments are served:
 
 - **Aggregated**: one server, prefill and decode in one process group.
 - **P/D**: a prefill node and a decode node of the same geometry, the KV moved over NIXL (LIBFABRIC over EFA)
   ([P/D](#pd)). Several prefill and decode nodes can sit behind one balancer.
 - **Cross-node prefill**: one prompt's prefill split by layers over 2 or more prefill nodes, for long-context
-  time to first token ([Cross-node prefill](#cross-node-prefill); design in `XNODE_PREFILL.md`).
+  time to first token ([Cross-node prefill](#cross-node-prefill)).
 
 Ergo follows the GLM-5.2 route: model-owned caches under an accounting KV pool, a custom `NeuronModelRuntime`
-(`serve/runtime.py`), and torch graphs (`serve/graph.py`) that call Ergo's own NKI kernels (`kernels/`, `decode/`)
-through `backend.stack.wrap_nki`.
+(`sglang_neuron/models/ergo/serve/runtime.py`), and torch graphs (`serve/graph.py`) that call Ergo's own NKI kernels
+(`kernels/`, `decode/`) through `backend.stack.wrap_nki`. The model is in `sglang_neuron/models/ergo/`; its design notes
+sit next to the code: [the paged KV](../../sglang_neuron/models/ergo/serve/PAGING.md), [the cross-node prefill](../../sglang_neuron/models/ergo/serve/XNODE_PREFILL.md) and
+[the decode step](../../sglang_neuron/models/ergo/decode/DESIGN.md). The [example](../../examples/ergo/) has the aggregated server and a P/D pair
+as scripts.
 
 ## Packing the weights
 
@@ -32,7 +39,7 @@ for one layer's expert tensors (about 9 GB for `Amazon-FMR/Ergo`): Docker's defa
 MoE layer with `unable to allocate shared memory`.
 Packing `Amazon-FMR/Ergo` with `--workers 64` takes about 50 s a layer.
 
-- `L00..L63/`: each layer's per-rank operands (`pack_layout.py` lists the keys and shapes). Attention, shared expert
+- `L00..L63/`: each layer's per-rank operands (`sglang_neuron/models/ergo/pack_layout.py` lists the keys and shapes). Attention, shared expert
   and dense FFN weights stay bf16. The routed experts are MXFP8 from `Amazon-FMR/Ergo-bf16` (requantized by
   `pack.py`), or MXFP4 as stored from `Amazon-FMR/Ergo` (half the expert bytes; `pack_meta.json` records which).
 - `head/`: `final_norm.npy` and `w_r<rank>.npy`, rank r's vocabulary rows of the LM head, transposed.
@@ -49,6 +56,11 @@ python -m sglang_neuron.models.ergo.pack_dec --src $PACK_DIR --dst $DECODE_PACK_
 ```
 
 ## Launch
+
+The commands below run inside the container ([container guide](../guides/container.md), [examples/README.md](../../examples/README.md#start-the-image)),
+with the checkpoint, the packs and a persistent compile cache (`TORCH_NEURONX_NEFF_CACHE_DIR`,
+`TORCH_NEURONX_HLO_CACHE_DIR`) on mounts; the [example](../../examples/ergo/) scripts set these. The first start compiles
+the role's programs (about 13 minutes for the aggregated server below); later starts load them from the cache.
 
 Aggregated:
 
@@ -93,7 +105,7 @@ default). `launch.launch_problems` refuses every launch the kernels do not serve
 | `SGLANG_NEURON_ERGO_PD_CHECKSUM` | unset | Debug: a directory; both PD roles checksum every 256 KiB item a request moved (`pd/checksum.py`, compared with `checksum.compare`). |
 | `SGLANG_NEURON_ERGO_FORCE_SLOT` | unset | Debug: every request takes this cache slot when it is free. |
 
-`docs/guides/reference-configuration.md` lists them all with their full semantics.
+[The configuration reference](../guides/reference-configuration.md) lists them all with their full semantics.
 
 ## What runs
 
@@ -113,12 +125,12 @@ chunk's 512 MB of rows. A chunk that does not end its prompt launches no first-t
 **Decode.** The batch's tokens arrive through the platform's decode token I/O and are looked up in each rank's `emb`
 shard on the device. The host builds the step's tables (slot tables, page tables `[R x MAXC]`, store and ring rows of
 the new tokens, RoPE rows, ring positions); nothing is read back. The heads select the greedy token on the device.
-Decode internals: `decode/DESIGN.md`.
+The decode step in detail: [its design note](../../sglang_neuron/models/ergo/decode/DESIGN.md).
 
 **Weights** load once into whole-model `[64, ...]` device stacks (`serve/weights.py`, one layer at a time through
 `pack_layout.layer_operands`); each prefill segment's operands are leading-dim views of the same stacks.
 
-**KV** (design: `PAGING.md`), a rank, bf16:
+**KV** (design: [the paged KV](../../sglang_neuron/models/ergo/serve/PAGING.md)), a rank, bf16:
 
 - `kst` / `vst` `[16, NPAGE, 1024, 128]`: the 16 global layers' stores, paged. An SGLang page (16384 tokens) is
   exactly one 1024-row block on every rank, so SGLang page id P is block P of every rank's stores. Page 0 is SGLang's
@@ -163,8 +175,8 @@ python -m sglang.launch_server --model-path $CKPT_DIR \
 Balancer (repeat `--prefill` / `--decode` for more nodes):
 
 ```bash
-python -m sglang_neuron.disaggregation.balancer --prefill http://<prefill>:30000 --bootstrap-port 8998 \
-    --decode http://<decode>:30000 --port 8000
+python -m sglang_neuron.disaggregation.balancer --prefill http://<prefill-ip>:30000 --bootstrap-port 8998 \
+    --decode http://<decode-ip>:30000 --port 8000
 ```
 
 - Each role builds and warms only its own phase: the prefill programs on a prefill node, `ergo_dec_step` on a decode.
@@ -301,7 +313,7 @@ by default on for R >= 8 only).
 ## Cross-node prefill
 
 A 1M-token prompt takes ~90-100 s to prefill on one node. N prefill nodes of the same launch can run one prompt as a
-layer pipeline (`serve/xnode.py`, design and measurements in `XNODE_PREFILL.md`): stage s runs segments
+layer pipeline (`serve/xnode.py`, design and measurements in [the cross-node prefill note](../../sglang_neuron/models/ergo/serve/XNODE_PREFILL.md)): stage s runs segments
 `bounds[s] .. bounds[s + 1] - 1` of every span. The **tail** (last stage) is the PD prefill the requests reach; the
 **head** and any middle stages take no requests and run each span the tail describes. Upstream stages merge their
 layers' KV into the tail's caches, so the tail's handoff to a decode is unchanged.
@@ -311,12 +323,17 @@ layers' KV into the tail's caches, so the tail's handoff to a decode is unchange
 SGLANG_NEURON_ERGO_XNODE=head SGLANG_NEURON_ERGO_XNODE_SPLIT=8 ... \
 python -m sglang.launch_server ... --disaggregation-mode prefill --skip-server-warmup
 # tail: the PD prefill behind the balancer
-SGLANG_NEURON_ERGO_XNODE=tail SGLANG_NEURON_ERGO_XNODE_SPLIT=8 SGLANG_NEURON_ERGO_XNODE_PEER=<head address> ... \
+SGLANG_NEURON_ERGO_XNODE=tail SGLANG_NEURON_ERGO_XNODE_SPLIT=8 SGLANG_NEURON_ERGO_XNODE_PEER=<head-ip> ... \
 python -m sglang.launch_server ... --disaggregation-mode prefill
 ```
 
-Three stages: `SPLIT=6,11`, the middle stage `SGLANG_NEURON_ERGO_XNODE=1` with `PEER=<head>`, the tail with
-`PEER=<head>,<middle>`. Every stage takes the same model flags, packs and programs.
+Three stages: `SPLIT=6,11`, the middle stage `SGLANG_NEURON_ERGO_XNODE=1` with `PEER=<head-ip>`, the tail with
+`PEER=<head-ip>,<middle-ip>`. Every stage takes the same model flags, packs and programs.
+
+## Chat
+
+The chat template is the checkpoint's. No reasoning parser is set, so the model's reasoning comes back inline in
+`content`, before the answer. Requests are greedy (`temperature` 0); logprobs are refused.
 
 ## Supported and refused
 
@@ -350,7 +367,7 @@ calibrated against `neuron-monitor` after warm-up:
 | free after warm-up | ~4.0 | ~2.0 | ~2.0 |
 
 - **The scratchpad page is Ergo's own** (`launch.SCRATCHPAD_PAGE_MB`: 1152 MiB on an aggregated server and a PD
-  prefill, 128 MiB on a decode). Every loaded program shares one scratchpad a rank, the largest program's internal
+  prefill, 128 MiB on a decode). Every loaded program shares one scratchpad a rank, the largest program's intermediate
   tensors rounded up to whole pages. The prefill segments need up to ~1.1 GiB, the decode step ~2 MiB; the plugin's
   default 3584 MiB page would bill 2.5-3.4 GiB a rank for nothing. The page changes only billing, not the programs.
 - A program's code is ~0.11 GiB (prefill segment), ~0.02 GiB (decode step): what limits the loaded programs is HBM.
@@ -358,7 +375,7 @@ calibrated against `neuron-monitor` after warm-up:
   `launch_problems` refuses a launch that leaves < 0.25 GiB.
 - At 1M context a prefill fits 2 slots with MXFP4 experts, a decode 8-16.
 
-## Performance
+## Measured
 
 Representative numbers on trn3.48xlarge nodes with 16 EFA interfaces, MXFP8 experts unless noted.
 
@@ -401,3 +418,8 @@ Decode TPOT by context and batch (expert-TP, ms):
 
 Multi-turn replay (sessions growing to 1M through 1P1D, HiCache on the prefill): every turn a radix hit; TTFT p50
 ~1.1 / 2.7 / 7.1 s at <= 128K / 128K-512K / 512K-1M, TPOT p50 ~19 / 23 / 30 ms.
+
+A serving check of the public `Amazon-FMR/Ergo` weights on the aggregated server (4 x 128K, packed with
+`pack_model` from the Hugging Face download): factual, arithmetic, logic and code chat prompts answer correctly, a
+needle in 2.8K to 54K tokens of generated filler is found, TTFT 0.83 s at 14.7K tokens (one chunk) and 1.85 s at 33K,
+and a decode inter-token latency of 30.5 ms at batch 1 with the EP decode.

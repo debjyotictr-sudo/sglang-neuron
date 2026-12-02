@@ -26,7 +26,7 @@ Per rank r = 8 d + j (device d, KV head j), bf16:
 - Pages of 1024 tokens were rejected: page k's block would sit on device k % 16 only, so either every rank holds every
   page id (16x memory) or the allocator becomes device-classed. The prefill only starts on the 16384 grid anyway; the
   cost of 16384 is allocation granularity, which the pool's NSLOT x context sizing already pays. Sub-page reuse comes
-  from partial-page entries and the resume program instead (`README.md`).
+  from partial-page entries and the resume program instead ([the Ergo recipe](../../../../docs/model-recipes/ergo.md)).
 
 ## Local layers: per-request rings and page-attached tails
 
