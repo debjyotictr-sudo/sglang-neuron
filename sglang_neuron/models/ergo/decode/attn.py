@@ -28,6 +28,8 @@ import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
+from ..kernels.mx_common import has_vector_exp
+
 P = 128
 KB = 512          # keys per global-loop block (one fp32 PSUM bank of scores)
 RING = 1024       # local-layer ring positions per request
@@ -51,6 +53,8 @@ LOC_OUT_GATHER = _os.environ.get("ERGO_LOC_OUT_GATHER", "1") == "1"
 # reset_reduce: no accumulator chained across instructions) instead of the Scalar engine's activation; ulp-level
 # different numerics (ERGO_DEC_VEXP=1; 2: also the merges' exp(M - Mnew) / exp(M_k - max); off by default)
 VEXP_LVL = int(_os.environ.get("ERGO_DEC_VEXP", "0"))
+if VEXP_LVL and not has_vector_exp():    # no nisa.exponential on trn2
+    VEXP_LVL = 0
 VEXP = VEXP_LVL >= 1
 VEXP_MERGE = VEXP_LVL >= 2
 

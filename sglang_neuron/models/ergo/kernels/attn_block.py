@@ -39,6 +39,7 @@ import os as _os
 import sglang_neuron.models.qwen35.kernels.giga.core.attention.attention_cte as _acte
 from sglang_neuron.models.qwen35.kernels.giga.core.attention.attention_cte import _attention_cte
 
+from .mx_common import has_vector_exp
 from .page_attn import kstat_finish, kstat_page, kstat_setup
 
 # attention_cte's compiler-placed arithmetic on fixed engines: the same call then gives the same bits in every Ergo
@@ -382,9 +383,10 @@ LOOP_FOLD = _os.environ.get("ERGO_LOOP_FOLD", "1") == "1"
 # probability transposes, 1.33 -> 0.96 ms a page on one core; changes bytes
 # (the probabilities are exp(s - c) rounded instead of exp(s - row max) rounded). ERGO_LOOP_KSTAT=0 at compile time:
 # the attention_cte page calls.
-LOOP_KSTAT = _os.environ.get("ERGO_LOOP_KSTAT", "1") == "1"
+# trn2 (24 MiB SBUF): off by default, its [V | 1] / K^T page tiles and the accumulator did not fit (NCC_EGCA111)
+LOOP_KSTAT = _os.environ.get("ERGO_LOOP_KSTAT", "0" if not has_vector_exp() else "1") == "1"
 KS_DEPTH = int(_os.environ.get("ERGO_KS_DEPTH", "2"))      # QK tiles issued ahead of their P.V
-KS_VEXP = _os.environ.get("ERGO_KS_VEXP", "1") == "1"      # every other key tile's exp on the Vector Engine
+KS_VEXP = _os.environ.get("ERGO_KS_VEXP", "1") == "1" and has_vector_exp()      # every other key tile's exp on the Vector Engine
 CMAX_MARGIN = 70.0   # c >= (Cauchy-Schwarz bound of the row's scores) - CMAX_MARGIN: exp(s - c) <= e^70, sums stay finite
 
 

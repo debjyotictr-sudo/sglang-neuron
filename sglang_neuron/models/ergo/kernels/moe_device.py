@@ -30,7 +30,8 @@ import nki.isa as nisa
 import nki.language as nl
 
 from .moe_lists import NMETA, P, TOPK, _count_reg, _dma_indirect, _gather, _zero_hbm, route_lists
-from .mx_common import XQ_DMA, Q, TILE, load_mx_scale, quant_rows_kmajor, quant_rows_kmajor_t, w_x4
+from . import experts_dq as dq
+from .mx_common import XQ_DMA, Q, TILE, load_mx_scale, quant_rows_kmajor, quant_rows_kmajor_t, use_dequant, w_x4
 
 import os as _os
 
@@ -123,7 +124,9 @@ _WSTATIC = int(_os.environ.get("ERGO_MOE_WSTATIC", "1"))
 _WENGS = [getattr(nisa.engine, e) for e in _os.environ.get("ERGO_MOE_WENGS", "").split(",") if e]
 # Small path, finalize (FIN_PIPE): the next iteration's blocks are prepared (list rows, meta, o, sum of squares, norm,
 # route weight) while this iteration's chained scatter-adds run
-FIN_PIPE = _os.environ.get("ERGO_MOE_FIN_PIPE", "1") == "1"
+# trn2 (dequant path): off by default, the pipelined finalize's scatter chain failed to compile there (NCC_IXDR001,
+# small path; the MX path compiles on trn3)
+FIN_PIPE = _os.environ.get("ERGO_MOE_FIN_PIPE", "0" if use_dequant() else "1") == "1"
 # Small path, down overflow items two an iteration with double-buffered weights (the next item's 4.5 MB streams while
 # this one computes; one item an iteration waited for its own load)
 DN_PAIR = _os.environ.get("ERGO_MOE_DN_PAIR", "1") == "1"
@@ -169,7 +172,7 @@ WR_UP = _os.environ.get("ERGO_MOE_WR_UP", "1") == "1"
 # all_gather sends those rows instead of bf16 x, and an up block gathers 128 of them and rebuilds the K-major operand
 # and its scales with 20 fp32 PE transposes (xq_rows_unpack) instead of 68 bf16 transposes + 16 quantizations.
 # 16K chunk ~748 -> ~704 ms (MXFP4), ~752 -> 709 ms (MXFP8), bit-identical, no NaN over 11 repeats (hardware)
-XQ_SRC = _os.environ.get("ERGO_MOE_XQ_SRC", "1") == "1"
+XQ_SRC = _os.environ.get("ERGO_MOE_XQ_SRC", "1") == "1" and not use_dequant()   # trn2: bf16 rows (no quantize_mx)
 # the same for the small path (T <= SMALL_T: the resume spans and the small program): its up gathers the quantized
 # rows and unpacks them (xq_rows_unpack) instead of quantizing the gathered bf16 rows. Needs the cc_keep alias guard:
 # without it the changed allocation put collective destinations over live buffers (resume span NaN every run). With it
@@ -702,7 +705,14 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
     WDT = up_w.dtype
     if dn_w.dtype != WDT:
         raise ValueError(f"up_w {up_w.dtype} and dn_w {dn_w.dtype} must share one MX format")
-    WX4 = w_x4(WDT)
+    DQ = use_dequant()      # trn2 (no MX matmul): weights dequantised per block, bf16 h slots (kernels/experts_dq.py)
+    if DQ:
+        assert WDT == nl.uint16 and not xq_in and not XQ_DMA, "trn2 dequant path: MXFP4 words, bf16 rows"
+        WX4 = None
+        assert not (UP_PF or DN_PF), "trn2 dequant path: ERGO_MOE_UP_PF / DN_PF prefetch variants are not ported"
+    else:
+        WX4 = w_x4(WDT)
+    HBY = 8 * P if DQ else 4 * P         # bytes of one h slot row: bf16 [4 slots, 128 tokens] or fp8x4 words
     CAPL = ((T + P) + P - 1) // P * P
     LPAD = UNROLL * P    # list reads of the last expert's surplus blocks
     f32, bf16 = nl.float32, nl.bfloat16
@@ -726,10 +736,14 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
     CX = NBX * P
     # h moves as raw bytes: an all_gather of 4-byte words is NOT byte-exact on trn3 (uint32 random bits: ~25% of
     # bytes changed, float32: NaN payloads changed; uint8 exact -- test/integration/ergo_ag_exact.py)
-    h_buf = nl.ndarray((NBX, P, P * 4), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_h")
+    h_buf = nl.ndarray((NBX, P, HBY), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_h")
     hs_buf = nl.ndarray((NBX, P, P), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_hs")
     wr_pm = WR_UP and SS_PM and LIST_T and not small and not UP_PF and not FIN_PF
     wr_buf = nl.ndarray((P, NBX), dtype=f32, buffer=nl.private_hbm, name=tag + "_wr") if wr_pm else None
+    if DQ:
+        lut_sb = nl.ndarray((P, 16), dtype=f32, buffer=nl.sbuf)
+        oh_sb = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
+        dq.build_tables(lut_sb, oh_sb)
 
     def lread(lcol_i, n):
         """[128, n] fp32: the lists' 128-entry blocks lcol .. lcol + n - 1 (L2T columns), one DMA."""
@@ -785,9 +799,17 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
         _gather(xb, xg, tg_i, P, W=H)
         return xb
 
+    def up_math_dq(xb, wup, sup):
+        # trn2: the same GEMM on dequantised bf16 weights; h leaves as bf16 slots hc [128, 4 tokens-slot] (h_slots)
+        xT = dq.transpose_slots(xb, H)
+        ps = dq.up_gemm(xT, wup, sup, lut_sb, oh_sb, nt_h, P, Isl)
+        return dq.h_slots(ps, P, Isl), None
+
     def up_math(xb, wup, sup):
         # tokens stationary: x (16 contraction tiles) stays, the slice's 512 weight columns stream through one
         # PSUM bank -> token-major h, quantized K-major for the down projection
+        if DQ:
+            return up_math_dq(xb, wup, sup)
         if xq_in:
             xq, xs = xq_rows_unpack(xb, H)
             xqv = lambda t: xq[:, t, :].view(nl.float8_e4m3fn_x4)
@@ -805,10 +827,11 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
         return quant_rows_kmajor([hb_], Isl)                  # [128, 1, UB] x4 + scales
 
     def up_store(cb, hq, hs):
-        hq8 = hq.view(nl.uint8).reshape((P, 4 * P))
-        _ddma(dst=h_buf.ap(pattern=[[4 * P, P], [1, 4 * P]], offset=0, scalar_offset=cb, indirect_dim=0), src=hq8)
-        _ddma(dst=hs_buf.ap(pattern=[[P, P], [1, P]], offset=0, scalar_offset=cb, indirect_dim=0),
-              src=hs.reshape((P, P)))
+        hq8 = hq.view(nl.uint8).reshape((P, HBY))
+        _ddma(dst=h_buf.ap(pattern=[[HBY, P], [1, HBY]], offset=0, scalar_offset=cb, indirect_dim=0), src=hq8)
+        if hs is not None:
+            _ddma(dst=hs_buf.ap(pattern=[[P, P], [1, P]], offset=0, scalar_offset=cb, indirect_dim=0),
+                  src=hs.reshape((P, P)))
 
     def w_dyn(dst, src4, e_i, rows):
         """dst [128, a, b] <- src4[e] ([E, rows, a, b] HBM) at the run-time expert e_i (MX scale rows: rows 16)."""
@@ -1028,6 +1051,8 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
             def up_compute(b, xb, wup=wup, sup=sup, col_i=col_i):
                 # tokens stationary: x (16 contraction tiles) stays, the slice's 512 weight columns stream through one
                 # PSUM bank -> token-major h, quantized K-major for the down projection
+                if DQ:
+                    return up_math_dq(xb, wup, sup)
                 if xq_in:
                     xq, xs = xq_rows_unpack(xb, H)
                     xqv = lambda t: xq[:, t, :].view(nl.float8_e4m3fn_x4)
@@ -1046,11 +1071,12 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
                 return hq, hs
 
             def up_write(b, hq, hs, col_i=col_i):
-                hq8 = hq.view(nl.uint8).reshape((P, 4 * P))
+                hq8 = hq.view(nl.uint8).reshape((P, HBY))
                 cb = _plus(col_i, b)
-                _ddma(dst=h_buf.ap(pattern=[[4 * P, P], [1, 4 * P]], offset=0, scalar_offset=cb, indirect_dim=0), src=hq8)
-                _ddma(dst=hs_buf.ap(pattern=[[P, P], [1, P]], offset=0, scalar_offset=cb, indirect_dim=0),
-                      src=hs.reshape((P, P)))
+                _ddma(dst=h_buf.ap(pattern=[[HBY, P], [1, HBY]], offset=0, scalar_offset=cb, indirect_dim=0), src=hq8)
+                if hs is not None:
+                    _ddma(dst=hs_buf.ap(pattern=[[P, P], [1, P]], offset=0, scalar_offset=cb, indirect_dim=0),
+                          src=hs.reshape((P, P)))
 
             def wr_store(wrI, n, col_i=col_i):
                 _ddma(dst=wr_buf.ap(pattern=[[NBX, P], [1, n]], offset=0, scalar_offset=col_i, indirect_dim=1),
@@ -1124,9 +1150,9 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
         # path write h_buf / hs_buf at run-time offsets inside nl.fori_loop, the same hazard: gathered directly, a
         # 16384 chunk got stale words in a few routes' h on some executions (wrong / NaN routed rows, every row NaN
         # after the next global layer; hardware, ERGO_MOE_STAGE_ALL=0 restores the direct gathers)
-        h_src = _staged(h_buf.reshape((NBX * P, 4 * P)), nl.uint8, tag + "_hst").reshape((NBX, P, 4 * P))
+        h_src = _staged(h_buf.reshape((NBX * P, HBY)), nl.uint8, tag + "_hst").reshape((NBX, P, HBY))
         hs_src = _staged(hs_buf.reshape((NBX * P, P)), nl.uint8, tag + "_hsst").reshape((NBX, P, P))
-    h_all = nl.ndarray((ndev_ranks * NBX, P, 4 * P), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_h_all")
+    h_all = nl.ndarray((ndev_ranks * NBX, P, HBY), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_h_all")
     hs_all = nl.ndarray((ndev_ranks * NBX, P, P), dtype=nl.uint8, buffer=nl.private_hbm, name=tag + "_hs_all")
     if STAGE_DEP and (small or STAGE_ALL):
         _fence(tag + "_sfence")         # the staged copies above are complete
@@ -1173,13 +1199,25 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
         ftab = _fin_table(tb, gid_bc, E_L, NBO, CAPL, HB, NSSH, NSS, tag + "_ftab")
 
     def dn_load(cb):
-        hb = nl.ndarray((P, nt_i, 4 * P), dtype=nl.uint8, buffer=nl.sbuf)
-        hsb = nl.ndarray((P, nt_i, P), dtype=nl.uint8, buffer=nl.sbuf)
-        _ddma(dst=hb, src=h_all.ap(pattern=[[4 * P, P], [NBX * P * 4 * P, nt_i], [1, 4 * P]], offset=0,
+        hb = nl.ndarray((P, nt_i, HBY), dtype=nl.uint8, buffer=nl.sbuf)
+        _ddma(dst=hb, src=h_all.ap(pattern=[[HBY, P], [NBX * P * HBY, nt_i], [1, HBY]], offset=0,
                                    scalar_offset=cb, indirect_dim=0))
+        if DQ:
+            return hb, None
+        hsb = nl.ndarray((P, nt_i, P), dtype=nl.uint8, buffer=nl.sbuf)
         _ddma(dst=hsb, src=hs_all.ap(pattern=[[P, P], [NBX * P * P, nt_i], [1, P]], offset=0, scalar_offset=cb,
                                      indirect_dim=0))
         return hb, hsb
+
+    def dn_mm_dq(ps, hb, wdn, sdn, c):
+        """trn2: down GEMM of one 128-route block, output columns c 512 .. (hb u8 [128, nt_i, HBY]: rank s's bf16 h
+        slot [4, 128 tokens] in tile s), the weights dequantised tile by tile."""
+        hbf = hb.view(bf16).reshape((P, nt_i, 4 * P))
+        for s_ in range(nt_i):
+            d = dq.dequant_block(wdn[:, s_, c * 512: (c + 1) * 512], sdn[:, s_, c * 512: (c + 1) * 512], lut_sb, oh_sb)
+            for j in range(Q):
+                nisa.nc_matmul(dst=ps, stationary=hbf[:, s_, j * P:(j + 1) * P], moving=d[:, j, :],
+                               accumulate=(s_ + j > 0))
 
     def dn_math(cb, hb, hsb, wdn, sdn, ssp):
         """One slot block's down: o (bf16) -> o_buf block cb; its partial sum of squares -> ssp (SBUF [128, 1])."""
@@ -1187,10 +1225,13 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
         sq = nl.ndarray((P, Hs // 512), dtype=f32, buffer=nl.sbuf)
         for c in range(Hs // 512):
             ps = nl.ndarray((P, 512), dtype=f32, buffer=nl.psum)
-            for s_ in range(nt_i):
-                nisa.nc_matmul_mx(dst=ps, stationary=hb[:, s_, :].view(nl.float8_e4m3fn_x4).reshape((P, P)),
-                                  moving=wdn[:, s_, c * 512: (c + 1) * 512].view(WX4),
-                                  stationary_scale=hsb[:, s_, :], moving_scale=sdn[:, s_, c * 512: (c + 1) * 512])
+            if DQ:
+                dn_mm_dq(ps, hb, wdn, sdn, c)
+            else:
+                for s_ in range(nt_i):
+                    nisa.nc_matmul_mx(dst=ps, stationary=hb[:, s_, :].view(nl.float8_e4m3fn_x4).reshape((P, P)),
+                                      moving=wdn[:, s_, c * 512: (c + 1) * 512].view(WX4),
+                                      stationary_scale=hsb[:, s_, :], moving_scale=sdn[:, s_, c * 512: (c + 1) * 512])
             nisa.tensor_copy(dst=o[:, c * 512: (c + 1) * 512], src=ps)
             junk = nl.ndarray((P, 512), dtype=f32, buffer=nl.sbuf)
             nisa.activation(dst=junk, op=nl.square, data=o[:, c * 512: (c + 1) * 512], reduce_op=nl.add,
@@ -1352,11 +1393,13 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
 
             def dn_fetch(b, col_i=col_i):
                 cb = _plus(col_i, b)
-                hb = nl.ndarray((P, nt_i, 4 * P), dtype=nl.uint8, buffer=nl.sbuf)
-                hsb = nl.ndarray((P, nt_i, P), dtype=nl.uint8, buffer=nl.sbuf)
+                hb = nl.ndarray((P, nt_i, HBY), dtype=nl.uint8, buffer=nl.sbuf)
                 # all 8 slices of the block in one DMA each (h_all is [rank][block][partition][bytes])
-                _ddma(dst=hb, src=h_all.ap(pattern=[[4 * P, P], [NBX * P * 4 * P, nt_i], [1, 4 * P]], offset=0,
+                _ddma(dst=hb, src=h_all.ap(pattern=[[HBY, P], [NBX * P * HBY, nt_i], [1, HBY]], offset=0,
                                            scalar_offset=cb, indirect_dim=0))
+                if DQ:
+                    return hb, None
+                hsb = nl.ndarray((P, nt_i, P), dtype=nl.uint8, buffer=nl.sbuf)
                 _ddma(dst=hsb, src=hs_all.ap(pattern=[[P, P], [NBX * P * P, nt_i], [1, P]], offset=0, scalar_offset=cb,
                                              indirect_dim=0))
                 return hb, hsb
@@ -1367,10 +1410,14 @@ def moe_device_body(xg, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, ndev_ranks, C
                 sq = nl.ndarray((P, Hs // 512), dtype=f32, buffer=nl.sbuf)
                 for c in range(Hs // 512):
                     ps = nl.ndarray((P, 512), dtype=f32, buffer=nl.psum)
-                    for s in range(nt_i):
-                        nisa.nc_matmul_mx(dst=ps, stationary=hb[:, s, :].view(nl.float8_e4m3fn_x4).reshape((P, P)),
-                                          moving=wdn[:, s, c * 512: (c + 1) * 512].view(WX4),
-                                          stationary_scale=hsb[:, s, :], moving_scale=sdn[:, s, c * 512: (c + 1) * 512])
+                    if DQ:
+                        dn_mm_dq(ps, hb, wdn, sdn, c)
+                    else:
+                        for s in range(nt_i):
+                            nisa.nc_matmul_mx(dst=ps, stationary=hb[:, s, :].view(nl.float8_e4m3fn_x4).reshape((P, P)),
+                                              moving=wdn[:, s, c * 512: (c + 1) * 512].view(WX4),
+                                              stationary_scale=hsb[:, s, :],
+                                              moving_scale=sdn[:, s, c * 512: (c + 1) * 512])
                     nisa.tensor_copy(dst=o[:, c * 512: (c + 1) * 512], src=ps)
                     junk = nl.ndarray((P, 512), dtype=f32, buffer=nl.sbuf)
                     nisa.activation(dst=junk, op=nl.square, data=o[:, c * 512: (c + 1) * 512], reduce_op=nl.add,

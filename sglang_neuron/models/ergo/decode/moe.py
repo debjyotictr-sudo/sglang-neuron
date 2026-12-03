@@ -24,7 +24,8 @@ import nki.language as nl
 
 from ..kernels.fixed_order import ar_fixed
 from ..kernels.moe_device import _reg_of, _staged
-from ..kernels.mx_common import P, TILE, quant_rows_kmajor, w_x4
+from ..kernels import experts_dq as dq
+from ..kernels.mx_common import P, TILE, quant_rows_kmajor, use_dequant, w_x4
 
 import os as _os
 
@@ -154,7 +155,15 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
     nt_i = dn_w.shape[2]
     Hs = dn_w.shape[3]
     WDT = up_w.dtype           # expert weight words: uint32 = MXFP8 x4, uint16 = MXFP4 x4 (mx_common.w_x4)
-    WX4 = w_x4(WDT)
+    DQ = use_dequant()         # trn2: no MX matmul, dequantise the MXFP4 words and run bf16 matmuls (kernels/experts_dq.py)
+    if DQ:
+        assert WDT == nl.uint16, f"the trn2 expert path reads the MXFP4 pack (uint16 words), got {WDT}"
+        lut_sb = nl.ndarray((P, 16), dtype=f32, buffer=nl.sbuf)
+        oh_sb = nl.ndarray((dq.GROUP_ROWS, P), dtype=bf16, buffer=nl.sbuf)
+        dq.build_tables(lut_sb, oh_sb)
+        WX4 = None
+    else:
+        WX4 = w_x4(WDT)
     assert dn_w.dtype == WDT, (up_w.dtype, dn_w.dtype)
     Bp = e_out.shape[0]
     nr = 8
@@ -164,7 +173,10 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
     # ---- 1. x quantized once ----
     xb = nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf)[:B]
     _ddma(dst=xb, src=x_blk[0:B])
-    xq, xs = quant_rows_kmajor([xb], H)
+    if DQ:
+        xT = dq.transpose_slots(xb, H)
+    else:
+        xq, xs = quant_rows_kmajor([xb], H)
 
     # ---- 2. route weights of the device's experts, touched list ----
     ms = nl.ndarray((P, 16), dtype=f32, buffer=nl.sbuf)[:B]
@@ -247,6 +259,8 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
     # fetch of a slot is one DMA of 8 runs per partition (separate hq / hs buffers doubled the small DMA packets,
     # which took ~30% of the DMA engines' time in the down loop, hardware)
     B5 = (B * 5 + 3) // 4 * 4     # padded to whole x4 words (the fp8x4 views of later slices)
+    if DQ:
+        B5 = 8 * B                # trn2: the h slot is bf16 [P, 4, B] (4 slots of B rows, 2 bytes each)
     hsend = nl.ndarray((NS_, P, B5), dtype=u8, buffer=nl.private_hbm, name=n("hsend"))
     HK = nt_h // 2
 
@@ -302,6 +316,38 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
         st = nl.ndarray((P, nt_h, Isl), dtype=u8, buffer=nl.sbuf)
         nisa.memset(st, 0)      # MX scales use 16 of the 128 partitions (load_mx_scale's layout); the rest stay 0
         return nl.ndarray((P, nt_h, Isl), dtype=WDT, buffer=nl.sbuf), st
+
+    if DQ:
+        def up_fetch(ei, ctr, bufs):
+            wt, st = bufs
+            _load_dyn(wt, up_w, [[nt_h * Isl, P], [Isl, nt_h], [1, Isl]], 0, ei, 0)
+            _load_dyn(st, up_s, [[nt_h * Isl, 16], [Isl, nt_h], [1, Isl]], 0, ei, 1)
+
+        def up_mm(bufs):
+            wt, st = bufs
+            return dq.up_gemm(xT, wt, st, lut_sb, oh_sb, nt_h, B, Isl)
+
+        def _up_act(ps):
+            return dq.h_slots(ps, B, Isl)
+
+        def up_ep(ps, ctr):
+            hc = _up_act(ps)
+            nisa.dma_copy(dst=hsend.ap(pattern=[[B5, P], [1, B5]], offset=0, scalar_offset=ctr, indirect_dim=0),
+                          src=hc.view(u8))
+
+        def up_fetch_s(e, bufs):
+            wt, st = bufs
+            for h_ in range(2):
+                nisa.dma_copy(dst=wt[:, h_ * HK:(h_ + 1) * HK, :], src=up_w[e, :, h_ * HK:(h_ + 1) * HK, :])
+            nisa.dma_copy(dst=st, src=up_s[e])
+
+        def up_ep_s(ps, e):
+            hc = _up_act(ps)
+            nisa.dma_copy(dst=hsend[e], src=hc.view(u8))
+
+        def up_bufs():
+            return (nl.ndarray((P, nt_h, Isl), dtype=WDT, buffer=nl.sbuf),
+                    nl.ndarray((16, nt_h, Isl), dtype=u8, buffer=nl.sbuf))
 
     static = B >= STATIC_MIN_B
     if static:
@@ -406,6 +452,32 @@ def moe_decode_body(x_blk, mg, gid, up_w, up_s, dn_w, dn_s, esc, grp, B, eps, e_
         nisa.memset(sd, 0)
         return (nl.ndarray((P, nt_i, B5), dtype=u8, buffer=nl.sbuf), nl.ndarray((P, nt_i, Hs), dtype=WDT,
                 buffer=nl.sbuf), sd)
+
+    if DQ:
+        def dn_fetch(ei, ctr, bufs):
+            hb, wd, sd = bufs
+            _ddma(dst=hb, src=hv.ap(pattern=[[B5, P], [NS_ * P * B5, nt_i], [1, B5]], offset=0, scalar_offset=ctr,
+                                    indirect_dim=0), oob_mode=nisa.oob_mode.skip)
+            _load_dyn(wd, dn_w, [[nt_i * Hs, P], [Hs, nt_i], [1, Hs]], 0, ei, 0)
+            _load_dyn(sd, dn_s, [[nt_i * Hs, 16], [Hs, nt_i], [1, Hs]], 0, ei, 1)
+
+        def dn_mm(bufs):
+            hb, wd, sd = bufs
+            return dq.down_gemm(hb.view(bf16), wd, sd, lut_sb, oh_sb, nt_i, B, Hs)
+
+        def dn_fetch_s(e, bufs):
+            hb, wd, sd = bufs
+            gi_, k_ = gof[e]
+            hvh, gn = hvs[gi_]
+            nisa.dma_copy(dst=hb, src=hvh.ap(pattern=[[B5, P], [gn * P * B5, nt_i], [1, B5]], offset=k_ * P * B5))
+            for c in range(NC):
+                nisa.dma_copy(dst=wd[:, :, c * 512:(c + 1) * 512], src=dn_w[e, :, :, c * 512:(c + 1) * 512])
+            nisa.dma_copy(dst=sd, src=dn_s[e])
+
+        def dn_bufs():
+            return (nl.ndarray((P, nt_i, B5), dtype=u8, buffer=nl.sbuf),
+                    nl.ndarray((P, nt_i, Hs), dtype=WDT, buffer=nl.sbuf),
+                    nl.ndarray((16, nt_i, Hs), dtype=u8, buffer=nl.sbuf))
 
     if static:
         _static_slots(list(range(E_L)), dn_bufs, dn_fetch_s, dn_mm, dn_ep_s)

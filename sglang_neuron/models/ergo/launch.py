@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The launch rules of Ergo (catalog.ModelSpec.launch_hooks): one aggregated server on a trn3.48xlarge, or one PD role
+"""The launch rules of Ergo (catalog.ModelSpec.launch_hooks): one aggregated server on a trn3.48xlarge or a trn2.48xlarge (LNC1), or one PD role
 (``--disaggregation-mode prefill`` / ``decode`` with ``--disaggregation-transfer-backend nixl``) on each of two.
 
 The platform runs ``apply_defaults``, ``kv_page_size`` and ``launch_problems`` in the launching process, before any
@@ -105,7 +105,33 @@ SCRATCHPAD_PAGE_MB = (("aggregated", 1152), ("prefill", 1152), ("decode", 128))
 # A rank's HBM (GiB), measured with neuron-monitor (docs/model-recipes/ergo.md, "HBM budget"): what bounds a launch is
 # the rank's 18 GiB (a trn3 device's 144 GiB over its 8 ranks), not a count of loaded programs (an earlier "9th program fails"
 # was the 3.5 GiB scratchpad page leaving no HBM)
-HBM_RANK_GIB = 18.0
+HBM_RANK_GIB = 18.0          # trn3
+# A rank's HBM by platform family: a device's HBM over its 8 NeuronCores at LNC1 (trn3 144 GiB, trn2 96 GiB). The 128-rank
+# grid (16 devices x 8) is the same on trn2.48xlarge at LNC1, so only the budget differs.
+HBM_RANK_GIB_BY_TARGET = {"trn3": 18.0, "trn2": 12.0}
+TARGET_ENV = "NEURON_PLATFORM_TARGET_OVERRIDE"
+
+
+def platform_family(environ=os.environ):
+    """The platform family ("trn2", "trn3"): NEURON_PLATFORM_TARGET_OVERRIDE, else the runtime's instance family, else
+    None (no Neuron runtime in this process: the trn3 budget stays)."""
+    target = environ.get(TARGET_ENV, "").strip()
+    if not target:
+        try:
+            from sglang_neuron.backend.stack import get_platform_target
+
+            target = str(get_platform_target())
+        except Exception:
+            return None
+    for family in HBM_RANK_GIB_BY_TARGET:
+        if target.startswith(family):
+            return family
+    return None
+
+
+def hbm_rank_gib(environ=os.environ) -> float:
+    return HBM_RANK_GIB_BY_TARGET.get(platform_family(environ), HBM_RANK_GIB)
+
 WEIGHTS_GIB = 12.77          # the 21 layer stacks, head and embedding: 13.71e9 B with either expert layout
 TP_EXPERTS_GIB = 8.25        # the expert-TP routed experts an aggregated server would hold beside the EP ones
 # MXFP4 routed experts (a pack whose up_w holds uint16 x4 words, pack_model.py of an mxfp4 checkpoint): half the MXFP8
@@ -230,7 +256,7 @@ def hbm_budget(server_args, small: bool, environ=os.environ, resume: bool = Fals
              "runtime": dict(RUNTIME_GIB)[kind],
              "scratchpad": page + SCRATCH_EXTRA_GIB,
              "programs": sum(n * dict(PROGRAM_GIB)[k] for k, n in programs.items())}
-    parts["free"] = HBM_RANK_GIB - sum(parts.values())
+    parts["free"] = hbm_rank_gib(environ) - sum(parts.values())
     return parts
 
 
@@ -364,7 +390,7 @@ def launch_problems(server_args, checkpoint_config: dict, environ=os.environ) ->
     problems += _role_problems(server_args)
     if _int(server_args, "tp_size") != WORLD:
         problems.append(f"--tp-size {_int(server_args, 'tp_size')}: the kernels run on the {WORLD} NeuronCores of a "
-                        f"trn3.48xlarge; launch with --tp-size {WORLD}")
+                        f"trn3.48xlarge or a trn2.48xlarge at LNC1; launch with --tp-size {WORLD}")
     if _int(server_args, "pp_size") != 1:
         problems.append("--pp-size: the kernels run every layer on every rank; launch without it")
     if _int(server_args, "ep_size") != 1:
@@ -418,7 +444,7 @@ def launch_problems(server_args, checkpoint_config: dict, environ=os.environ) ->
     if budget is not None and budget["free"] < MIN_FREE_GIB:
         what = " with the small prefill program" if small == "1" else ""
         what += " with the resume program" if resume == "1" else ""
-        problems.append(f"the rank's HBM{what}: {_budget_text(budget)} of {HBM_RANK_GIB:.0f} (a launch keeps "
+        problems.append(f"the rank's HBM{what}: {_budget_text(budget)} of {hbm_rank_gib(environ):.0f} (a launch keeps "
                         f"{MIN_FREE_GIB} GiB free for its requests' tensors); launch with fewer "
                         "--max-running-requests or a smaller --context-length"
                         + (f", or {SMALL_ENV}=0" if small == "1" else "")

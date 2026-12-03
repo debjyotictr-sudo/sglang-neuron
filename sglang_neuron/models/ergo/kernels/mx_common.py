@@ -18,6 +18,24 @@ TILE = P * Q
 _WORD_TO_X4 = {nl.uint32: nl.float8_e4m3fn_x4, nl.uint16: nl.float4_e2m1fn_x4}
 
 
+def use_dequant() -> bool:
+    """True where the MX matmul does not exist (trn2, NeuronCore-v3): the routed experts then dequantise their MXFP4
+    words and use the ordinary matmul (kernels/experts_dq.py). ERGO_MX_DEQUANT=1/0 forces it; otherwise it follows the
+    platform target (trn3 keeps the MX path)."""
+    forced = _os.environ.get("ERGO_MX_DEQUANT", "").strip()
+    if forced in ("0", "1"):
+        return forced == "1"
+    from sglang_neuron.backend.stack import get_platform_target, normalize_target_family
+
+    return normalize_target_family(str(get_platform_target())) != "trn3"
+
+
+def has_vector_exp() -> bool:
+    """nisa.exponential (Vector-engine exp with fused row sum) exists on NeuronCore-v4 only; on trn2 every softmax
+    exponential stays on the Scalar engine's activation. Follows use_dequant() (same platform test, same override)."""
+    return not use_dequant()
+
+
 def w_x4(word_dtype):
     """The MX x4 dtype of an expert weight word dtype (uint32 -> MXFP8, uint16 -> MXFP4)."""
     if word_dtype not in _WORD_TO_X4:
