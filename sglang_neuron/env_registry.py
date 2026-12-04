@@ -40,6 +40,10 @@ KNOBS: dict = {
     "SGLANG_NEURON_ERGO_DECODE_PACK": CONFIG,
     # the small (T = 8192) prefill program for short prompts (1 | 0; models/ergo/launch.apply_defaults decides)
     "SGLANG_NEURON_ERGO_SMALL_PREFILL": CONFIG,
+    # the aggregated / prefill scratchpad page (MiB) and a measured prefill program extent (MiB) the HBM budget bills
+    # in whole pages (models/ergo/launch.scratchpad_gib)
+    "SGLANG_NEURON_ERGO_SCRATCHPAD_PAGE_MB": CONFIG,
+    "SGLANG_NEURON_ERGO_SCRATCH_EXTENT_MB": CONFIG,
     # the resume program (spans of 4096 / 8192 from any 1024-aligned start; 1 | 0, launch.apply_defaults decides) and
     # the partial-page entries beside the chunk-keyed tree it reads (a count; mem_cache/partial_pages.py)
     "SGLANG_NEURON_ERGO_RESUME": CONFIG,
