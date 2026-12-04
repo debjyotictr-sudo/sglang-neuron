@@ -22,19 +22,24 @@ import nki.language as nl
 from ..kernels import fixed_order as _fo
 from ..kernels.fixed_order import ar_fixed, rs_fixed
 from ..kernels.layer import _u8
+from ..kernels.mx_common import has_vector_exp
 
 P = 128
 ND = 16
+# trn2 (NeuronCore-v3): the runtime runs a collective on a two-dimensional (SBUF) input only with its mesh algorithm,
+# which it does not pick for the head group ("Two-dimensional input is only supported by mesh algorithm", hardware):
+# the two SBUF -> SBUF head all_gathers below are off there (the HBM gathers: the same bytes)
+_SB_DEF = "1" if has_vector_exp() else "0"
 # o_proj (Tr 1, row view out): ordered sum + head all_gather on SBUF tensors (no HBM store, its ~4 us completion wait
 # before the trigger, or reload): byte-identical; step R 1 -0.3, R 4 -0.15, R 8 +-0 ms (ERGO_OP_SBUF=0 restores)
-OP_SBUF = __import__("os").environ.get("ERGO_OP_SBUF", "1") == "1"
+OP_SBUF = __import__("os").environ.get("ERGO_OP_SBUF", _SB_DEF) == "1"
 # x / x2 K-major by a DMA transpose straight from the gathered rows (no SBUF load + 64 PE transposes + copies on the
 # chain before the QKV / router / shared GEMMs). Byte-identical; step R 1 / 4 / 8 -0.6 / -1.2 / -0.7 ms (served shape);
 # the x2 transpose is not held behind the MoE weight fetches (its consumer starts ~1.9 us after issue). ERGO_XT_DMA=0
 XT_DMA = __import__("os").environ.get("ERGO_XT_DMA", "1") == "1"
 # the QKV head all_gather SBUF -> SBUF straight into qkv_post's rows: byte-identical; on top of XT_DMA step R 1 / 4
 # -0.2 / -0.3 ms, R 8 +-0 (ERGO_QKV_SBUF=0 restores the HBM gather + reloads)
-QKV_SBUF = __import__("os").environ.get("ERGO_QKV_SBUF", "1") == "1"
+QKV_SBUF = __import__("os").environ.get("ERGO_QKV_SBUF", _SB_DEF) == "1"
 # the shared expert's head-group sum at Tr > 1 as one ring all_reduce a row (each a one-row buffer: an element's
 # order is set by its column, never by its row, as at Tr = 1) instead of the all_gather of every device's [Tr, H] +
 # the 16-block ordered sum. ERGO_AR_ROWS = the largest Tr that takes it (0: off)

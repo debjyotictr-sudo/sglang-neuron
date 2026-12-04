@@ -48,6 +48,12 @@ from .shared_tp import shared_partial_body
 
 P = 128
 COMBINE_BF16 = True    # MoE combine partials sent as bf16 (summed in fp32)
+# trn2 (NeuronCore-v3): the runtime has no mesh algorithm for a head-group (cross-device) all_to_all past 16 MiB
+# ("not a supported operation for mesh (op_type 7)"; 16 MiB runs, 32 MiB does not, hardware probe). Such an exchange
+# runs as column chunks of at most A2A_MAX bytes a rank, each staged contiguous: the same bytes to the same ranks.
+# ERGO_A2A_MAX_MB overrides (0: never split); trn3 does not split.
+from .mx_common import has_vector_exp as _has_vexp
+A2A_MAX = int(float(_os.environ.get("ERGO_A2A_MAX_MB", "0" if _has_vexp() else "16")) * (1 << 20))
 # local layers of the chunk program: the halo exchange (the tail K / V over the head group) is issued from inside the
 # projections, right after the last token block's K / V (attn_proj_body after_tail), so it overlaps the remaining
 # projections instead of following them (the attention waited ~0.16-0.18 ms for it on a 16K chunk). Same values
@@ -145,6 +151,30 @@ def _u8(t):
     R, W = t.shape
     sz = {nl.bfloat16: 2, nl.float32: 4, nl.uint8: 1, nl.int32: 4, nl.uint32: 4}[t.dtype]
     return t.view(nl.uint8).reshape((R, W * sz))
+
+
+def _a2a(src, dst, grp, name):
+    """ncc.all_to_all of src -> dst ([R, W] HBM, any dtype, collective_dim 0) as uint8 bytes; past A2A_MAX bytes a
+    rank, as column chunks staged contiguous (src chunk -> name_s<k>, all_to_all -> name_d<k>, -> dst columns)."""
+    s8, d8 = _u8(src), _u8(dst)
+    R, Wb = s8.shape
+    if not A2A_MAX or R * Wb <= A2A_MAX:
+        ncc.all_to_all(srcs=[s8], dsts=[d8], replica_group=grp, collective_dim=0)
+        return
+    k = 2
+    while R * (Wb // k) > A2A_MAX or Wb % k:
+        k += 1
+    wc = Wb // k
+    for c in range(k):
+        cs = nl.ndarray((R, wc), dtype=nl.uint8, buffer=nl.private_hbm, name=f"{name}_s{c}")
+        cd = nl.ndarray((R, wc), dtype=nl.uint8, buffer=nl.private_hbm, name=f"{name}_d{c}")
+        for r0 in range(0, R, P):
+            m = min(P, R - r0)
+            nisa.dma_copy(dst=cs[r0:r0 + m], src=s8[r0:r0 + m, c * wc:(c + 1) * wc])
+        ncc.all_to_all(srcs=[cs], dsts=[cd], replica_group=grp, collective_dim=0)
+        for r0 in range(0, R, P):
+            m = min(P, R - r0)
+            nisa.dma_copy(dst=d8[r0:r0 + m, c * wc:(c + 1) * wc], src=cd[r0:r0 + m])
 
 
 def _copy_hbm(dst, src, n, W, dtype):
@@ -1529,7 +1559,7 @@ def layer_body(h, W, G, is_global, is_moe, C, eps, tag):
             else:
                 e_src = e_full[0:T]
             e_rcv = nl.ndarray((T, Hs), dtype=cdt, buffer=nl.private_hbm, name=n("ercv"))
-            ncc.all_to_all(srcs=[_u8(e_src)], dsts=[_u8(e_rcv)], replica_group=G["head"], collective_dim=0)
+            _a2a(e_src, e_rcv, G["head"], n("ercv"))
             cc_keep.after(n("ercv"))
             eb = nl.ndarray((Tb, Hs), dtype=f32, buffer=nl.private_hbm, name=n("eb"))
             cmb_dma = COMBINE_DMA and nd <= 16 and not (_MOE_SMALL and T <= _MOE_SMALL_T)
