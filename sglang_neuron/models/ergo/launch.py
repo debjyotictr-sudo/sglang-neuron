@@ -101,7 +101,27 @@ TIERS = (1, 4, 16, 64)      # serve/layout.TIERS (kept in step by a unit test)
 # segment programs' intermediate-tensor extent (def.json, max offset + size of the virtual buffers) grew from 744 to
 # 1089 MiB (resume span 180 -> 285, small program 357 -> 485), past a 1024 MiB page (two pages: +1 GiB a rank). 1152
 # MiB holds it in one page. The decode step does not load a prefill segment and keeps its 128 MiB page.
-SCRATCHPAD_PAGE_MB = (("aggregated", 1152), ("prefill", 1152), ("decode", 128))
+# SCRATCHPAD_PAGE_ENV (MiB) states the aggregated / prefill page instead; read at import, as the catalog reads this
+# table, so the compiler's page and the runtime's stay one value in every process of the launch.
+SCRATCHPAD_PAGE_ENV = "SGLANG_NEURON_ERGO_SCRATCHPAD_PAGE_MB"
+PREFILL_PAGE_MB = 1152
+
+
+def _stated_page_mb(environ=os.environ):
+    value = environ.get(SCRATCHPAD_PAGE_ENV, "").strip()
+    return int(value) if value.isdigit() and int(value) > 0 else None
+
+
+SCRATCHPAD_PAGE_MB = (("aggregated", _stated_page_mb() or PREFILL_PAGE_MB),
+                      ("prefill", _stated_page_mb() or PREFILL_PAGE_MB), ("decode", 128))
+# A prefill program's scratchpad extent (MiB, the largest loaded program's intermediate tensors), by platform family:
+# the runtime reserves it in whole pages, so the budget bills ceil(extent / page) pages. trn3: 1089 (above). trn2
+# (the dequant expert path keeps bf16 h slots and rows, kernels/moe_device.py HBY): past one 1152 MiB page (a
+# 4 x 32K launch failed loading its second program on "Failed to allocate DEVICE memory (1207959552 bytes) ...
+# virtual scratchpad"); billed as the two pages until measured. SCRATCH_EXTENT_ENV states a measured extent.
+PREFILL_SCRATCH_MB_BY_TARGET = {"trn3": 1089, "trn2": 2 * PREFILL_PAGE_MB}
+DECODE_SCRATCH_MB = 2
+SCRATCH_EXTENT_ENV = "SGLANG_NEURON_ERGO_SCRATCH_EXTENT_MB"
 # A rank's HBM (GiB), measured with neuron-monitor (docs/model-recipes/ergo.md, "HBM budget"): what bounds a launch is
 # the rank's 18 GiB (a trn3 device's 144 GiB over its 8 ranks), not a count of loaded programs (an earlier "9th program fails"
 # was the 3.5 GiB scratchpad page leaving no HBM)
@@ -229,6 +249,20 @@ def pack_is_mxfp4(pack) -> bool:
     return descr in ("<u2", "|u2", "u2")
 
 
+def scratchpad_gib(role: str, environ=os.environ) -> float:
+    """A rank's scratchpad (GiB): the role's page (SCRATCHPAD_PAGE_ENV over the table on a role that prefills) times
+    the pages its largest program's extent takes (SCRATCH_EXTENT_ENV, else the platform's measured extent), and the
+    runtime's billing over them."""
+    if role == "decode":
+        page, extent = dict(SCRATCHPAD_PAGE_MB)["decode"], DECODE_SCRATCH_MB
+    else:
+        page = _stated_page_mb(environ) or PREFILL_PAGE_MB
+        stated = environ.get(SCRATCH_EXTENT_ENV, "").strip()
+        extent = (int(stated) if stated.isdigit() and int(stated) > 0
+                  else PREFILL_SCRATCH_MB_BY_TARGET.get(platform_family(environ), PREFILL_SCRATCH_MB_BY_TARGET["trn3"]))
+    return max(1, -(-int(extent) // int(page))) * page / 1024 + SCRATCH_EXTRA_GIB
+
+
 def _expert_pack(role: str, environ) -> str:
     """The pack whose routed experts a role holds: a decode's decode pack where set, else the pack."""
     if role == "decode" and environ.get(DECODE_PACK_ENV, "").strip():
@@ -238,7 +272,7 @@ def _expert_pack(role: str, environ) -> str:
 
 def hbm_budget(server_args, small: bool, environ=os.environ, resume: bool = False):
     """A rank's HBM after warm-up as the measured parts predict it (GiB, by part; None while the slots or the context
-    are unset): weights, caches, the runtime's own, the shared scratchpad (one page of the role's) and the loaded
+    are unset): weights, caches, the runtime's own, the shared scratchpad (scratchpad_gib: whole pages) and the loaded
     programs' code; "free" is what is left for the requests."""
     running, context = _get(server_args, "max_running_requests"), _get(server_args, "context_length")
     if running is None or context is None or not 0 < int(running) <= WORLD or not 0 < int(context) <= MAX_CONTEXT:
@@ -249,12 +283,11 @@ def hbm_budget(server_args, small: bool, environ=os.environ, resume: bool = Fals
     kind = "decode" if role == "decode" else "prefill"
     programs = loaded_programs(server_args, small, resume)
     tp_twice = role == "null" and environ.get(DECODE_MOE_ENV, "").strip().lower() == "tp"
-    page = dict(SCRATCHPAD_PAGE_MB)["aggregated" if role == "null" else role] / 1024
     saved = MX4_SAVED_GIB if pack_is_mxfp4(_expert_pack(role, environ)) else 0.0
     parts = {"weights": WEIGHTS_GIB - saved + ((TP_EXPERTS_GIB - saved) if tp_twice else 0.0),
              "caches": cache_bytes(int(running), int(context), tails=role != "decode") / 2**30,
              "runtime": dict(RUNTIME_GIB)[kind],
-             "scratchpad": page + SCRATCH_EXTRA_GIB,
+             "scratchpad": scratchpad_gib(role, environ),
              "programs": sum(n * dict(PROGRAM_GIB)[k] for k, n in programs.items())}
     parts["free"] = hbm_rank_gib(environ) - sum(parts.values())
     return parts
