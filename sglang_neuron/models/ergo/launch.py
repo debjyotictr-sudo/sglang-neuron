@@ -101,10 +101,13 @@ TIERS = (1, 4, 16, 64)      # serve/layout.TIERS (kept in step by a unit test)
 # segment programs' intermediate-tensor extent (def.json, max offset + size of the virtual buffers) grew from 744 to
 # 1089 MiB (resume span 180 -> 285, small program 357 -> 485), past a 1024 MiB page (two pages: +1 GiB a rank). 1152
 # MiB holds it in one page. The decode step does not load a prefill segment and keeps its 128 MiB page.
-# SCRATCHPAD_PAGE_ENV (MiB) states the aggregated / prefill page instead; read at import, as the catalog reads this
-# table, so the compiler's page and the runtime's stay one value in every process of the launch.
+# On trn2 the prefill programs' extent is 1380 MiB (below), so its page is 1408 MiB: one page holds it (two 1152 MiB
+# pages would bill 2.25 GiB of a trn2 rank's 12). SCRATCHPAD_PAGE_ENV (MiB) states the aggregated / prefill page
+# instead. The table is set at import (the platform family as platform_family finds it then), as the catalog reads it,
+# so the compiler's page and the runtime's stay one value in every process of the launch; hbm_budget bills that page.
 SCRATCHPAD_PAGE_ENV = "SGLANG_NEURON_ERGO_SCRATCHPAD_PAGE_MB"
 PREFILL_PAGE_MB = 1152
+PREFILL_PAGE_MB_BY_TARGET = {"trn3": 1152, "trn2": 1408}
 
 
 def _stated_page_mb(environ=os.environ):
@@ -112,14 +115,13 @@ def _stated_page_mb(environ=os.environ):
     return int(value) if value.isdigit() and int(value) > 0 else None
 
 
-SCRATCHPAD_PAGE_MB = (("aggregated", _stated_page_mb() or PREFILL_PAGE_MB),
-                      ("prefill", _stated_page_mb() or PREFILL_PAGE_MB), ("decode", 128))
-# A prefill program's scratchpad extent (MiB, the largest loaded program's intermediate tensors), by platform family:
-# the runtime reserves it in whole pages, so the budget bills ceil(extent / page) pages. trn3: 1089 (above). trn2
-# (the dequant expert path keeps bf16 h slots and rows, kernels/moe_device.py HBY): past one 1152 MiB page (a
-# 4 x 32K launch failed loading its second program on "Failed to allocate DEVICE memory (1207959552 bytes) ...
-# virtual scratchpad"); billed as the two pages until measured. SCRATCH_EXTENT_ENV states a measured extent.
-PREFILL_SCRATCH_MB_BY_TARGET = {"trn3": 1089, "trn2": 2 * PREFILL_PAGE_MB}
+# A prefill program's scratchpad extent (MiB, the largest loaded program's intermediate tensors: def.json, max offset +
+# size of the virtual buffers), by platform family: the runtime reserves it in whole pages ("Total HBM scratchpad usage
+# is the max across loaded NEFFs, rounded up to page size"), so the budget bills ceil(extent / page) pages. trn3: 1089
+# (above). trn2: 1380 (the 4 x 32K programs on a trn2.48xlarge, 5 Dec; the dequant expert path keeps bf16 h slots
+# and rows, kernels/moe_device.py HBY); at the 1152 MiB page a 4 x 32K launch failed loading its second program on
+# "Failed to allocate 1.125GB (usage: shared scratchpad)". SCRATCH_EXTENT_ENV states another measured extent.
+PREFILL_SCRATCH_MB_BY_TARGET = {"trn3": 1089, "trn2": 1380}
 DECODE_SCRATCH_MB = 2
 SCRATCH_EXTENT_ENV = "SGLANG_NEURON_ERGO_SCRATCH_EXTENT_MB"
 # A rank's HBM (GiB), measured with neuron-monitor (docs/model-recipes/ergo.md, "HBM budget"): what bounds a launch is
@@ -151,6 +153,13 @@ def platform_family(environ=os.environ):
 
 def hbm_rank_gib(environ=os.environ) -> float:
     return HBM_RANK_GIB_BY_TARGET.get(platform_family(environ), HBM_RANK_GIB)
+
+
+def _prefill_page_mb(environ=os.environ) -> int:
+    return _stated_page_mb(environ) or PREFILL_PAGE_MB_BY_TARGET.get(platform_family(environ), PREFILL_PAGE_MB)
+
+
+SCRATCHPAD_PAGE_MB = (("aggregated", _prefill_page_mb()), ("prefill", _prefill_page_mb()), ("decode", 128))
 
 WEIGHTS_GIB = 12.77          # the 21 layer stacks, head and embedding: 13.71e9 B with either expert layout
 TP_EXPERTS_GIB = 8.25        # the expert-TP routed experts an aggregated server would hold beside the EP ones
@@ -249,17 +258,23 @@ def pack_is_mxfp4(pack) -> bool:
     return descr in ("<u2", "|u2", "u2")
 
 
-def scratchpad_gib(role: str, environ=os.environ) -> float:
-    """A rank's scratchpad (GiB): the role's page (SCRATCHPAD_PAGE_ENV over the table on a role that prefills) times
-    the pages its largest program's extent takes (SCRATCH_EXTENT_ENV, else the platform's measured extent), and the
-    runtime's billing over them."""
+def _scratch_page_extent(role: str, environ=os.environ) -> tuple:
+    """A role's scratchpad page and its largest program's extent (MiB): the decode's 128 MiB page and step; else the
+    page the launch compiles with (SCRATCHPAD_PAGE_ENV, else the table's) and SCRATCH_EXTENT_ENV, else the platform's
+    measured extent."""
     if role == "decode":
-        page, extent = dict(SCRATCHPAD_PAGE_MB)["decode"], DECODE_SCRATCH_MB
-    else:
-        page = _stated_page_mb(environ) or PREFILL_PAGE_MB
-        stated = environ.get(SCRATCH_EXTENT_ENV, "").strip()
-        extent = (int(stated) if stated.isdigit() and int(stated) > 0
-                  else PREFILL_SCRATCH_MB_BY_TARGET.get(platform_family(environ), PREFILL_SCRATCH_MB_BY_TARGET["trn3"]))
+        return dict(SCRATCHPAD_PAGE_MB)["decode"], DECODE_SCRATCH_MB
+    page = _stated_page_mb(environ) or dict(SCRATCHPAD_PAGE_MB)["prefill"]
+    stated = environ.get(SCRATCH_EXTENT_ENV, "").strip()
+    if stated.isdigit() and int(stated) > 0:
+        return page, int(stated)
+    return page, PREFILL_SCRATCH_MB_BY_TARGET.get(platform_family(environ), PREFILL_SCRATCH_MB_BY_TARGET["trn3"])
+
+
+def scratchpad_gib(role: str, environ=os.environ) -> float:
+    """A rank's scratchpad (GiB): the role's page times the whole pages its largest program's extent takes
+    (_scratch_page_extent), and the runtime's billing over them."""
+    page, extent = _scratch_page_extent(role, environ)
     return max(1, -(-int(extent) // int(page))) * page / 1024 + SCRATCH_EXTRA_GIB
 
 
@@ -482,7 +497,8 @@ def launch_problems(server_args, checkpoint_config: dict, environ=os.environ) ->
                         "--max-running-requests or a smaller --context-length"
                         + (f", or {SMALL_ENV}=0" if small == "1" else "")
                         + (f", or {RESUME_ENV}=0" if resume == "1" else "")
-                        + (", or fewer decode buckets" if _role(server_args) != "prefill" else ""))
+                        + (", or fewer decode buckets" if _role(server_args) != "prefill" else "")
+                        + _page_hint(server_args, environ))
     sampler = environ.get(SAMPLER_ENV, "").strip().lower()
     if sampler not in ("", "greedy"):
         problems.append(f"{SAMPLER_ENV}={sampler}: the kernels' heads select the greedy token on the device; set it to "
@@ -492,6 +508,16 @@ def launch_problems(server_args, checkpoint_config: dict, environ=os.environ) ->
 
     problems += xnode.config_problems(server_args, environ)
     return problems
+
+
+def _page_hint(server_args, environ) -> str:
+    """The page that holds the largest program in one page, where the launch's page takes more than one."""
+    role = _role(server_args)
+    page, extent = _scratch_page_extent("decode" if role == "decode" else "prefill", environ)
+    if extent <= page:
+        return ""
+    return (f", or {SCRATCHPAD_PAGE_ENV}={-(-extent // 64) * 64} (the scratchpad page, {page} MiB, takes "
+            f"{-(-extent // page)} pages of the programs' {extent} MiB)")
 
 
 def _prefix_cache_problems(server_args) -> list:
